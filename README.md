@@ -17,6 +17,11 @@ Real-world dynamical systems often present **unordered entity observations**, **
   - Uses **hierarchical routing-by-agreement** (intra-edge softmax competition + independent inter-parent additive gates) and **conditional redundancy pruning** ($L(v \mid u_m)$ vs $L(v \mid u_m, u_k)$) to displace confounded proxy links.
   - Retains crystallized ($M_k \to 1$) capsules in an eviction-proof **Sleeping Regime Archive** (`regime_archive`) upon confirmed regime shocks, enabling fast **HMM Bayesian switching reactivation** when a previously learned regime returns.
 
+- **Active Causal Experimentation Organ (`nexus/world_hypotheses.py`, World V6)**:
+  - Automatically discovers observationally ambiguous causal triads (e.g., mediated chain $A \to B \to C$ vs common-cause fork $A \to B, A \to C$) strictly from bound observations and maintains competing `WorldHypothesis` models alongside a mandatory out-of-set **Unknown-World hypothesis** (`W_unknown`).
+  - Uses an exact errors-in-variables joint observational filter on passive data (preserving calibrated **observational ignorance**) and Pearl `do`-mutilated conjugate Bayesian Gaussian predictors during experimentation.
+  - Selects cost- and risk-penalized interventions via full-distribution **Expected Information Gain** ($\text{EIG}(a) = H(W \mid D) - \mathbb{E}_{y}[H(W \mid D, do(a), y)]$) alongside a pairwise full-distribution **Jensen–Shannon divergence** diagnostic ($\sum_{i,j} p_i p_j D_{JS}(P_i \,\|\, P_j)$), automatically stopping once posterior uncertainty is resolved.
+
 ---
 
 ## Repository Structure
@@ -24,23 +29,26 @@ Real-world dynamical systems often present **unordered entity observations**, **
 ```text
 nexus/
 ├── nexus/
-│   ├── world_v2.py        # 6-entity non-stationary causal benchmark (NEXUS World V2)
-│   ├── organism.py        # Repaired NEXUS V0.2/V0.3 multi-clock relational organism
-│   ├── baselines.py       # Parameter-matched baselines (A. Fixed MLP, B. Std Capsule,
-│   │                      #   C. Hebbian-Only, D. Capsule + Hebbian)
-│   ├── metrics.py         # Vectorized evaluation suite & counterfactual do(·) probes
-│   └── visualize.py       # Graph evolution, trajectory, and summary plotting
+│   ├── world_v2.py           # 6-entity non-stationary causal benchmark (NEXUS World V2)
+│   ├── world_v6.py           # Exact observationally-equivalent worlds (Chain, Fork, Unknown)
+│   ├── organism.py           # Repaired NEXUS V0.2/V0.3 multi-clock relational organism
+│   ├── world_hypotheses.py   # Isolated World V6 competing-hypotheses & active EIG organ
+│   ├── baselines.py          # Parameter-matched baselines (A-D) for World V2
+│   ├── metrics.py            # Vectorized evaluation suite & counterfactual do(·) probes
+│   ├── visualize.py          # World V2 graph evolution, trajectory, and summary plotting
+│   └── visualize_v6.py       # World V6 posterior, EIG/JSD, and benchmark visualizations
 ├── tests/
-│   └── test_nexus_v02.py  # Automated Phase 1, Phase 2, and V0.3 invariant tests
+│   ├── test_nexus_v02.py     # Automated Phase 1, Phase 2, and V0.3 invariant tests
+│   └── test_world_v6.py      # Observational equivalence, variance-only EIG, & V6 E2E tests
 ├── docs/
-│   └── PHASE1_AUDIT.md    # Code-level audit of the 10 defects in prototype_v01.py
-├── results/
-│   ├── csv/               # Per-seed, aggregated, ablation, and step-telemetry CSVs
-│   ├── snapshots/         # JSON capsule-pool and summary snapshots
-│   └── figures/           # Generated PNG visualizations
-├── prototype_v01.py       # Original 3-entity prototype preserved for audit comparison
-├── run_experiments.py     # Reproducible end-to-end benchmark & ablation runner
-├── EXPERIMENT_REPORT.md   # Full scientific report documenting successes & limitations
+│   └── PHASE1_AUDIT.md       # Code-level audit of the 10 defects in prototype_v01.py
+├── results/                  # World V2 CSVs, JSON snapshots, and PNG figures
+├── results_v6/               # World V6 CSVs, JSON snapshots, and PNG figures
+├── prototype_v01.py          # Original 3-entity prototype preserved for audit comparison
+├── run_experiments.py        # Reproducible World V2 benchmark & ablation runner
+├── run_world_v6.py           # Reproducible World V6 active-experimentation benchmark runner
+├── EXPERIMENT_REPORT.md      # Full World V2 scientific report
+├── WORLD_V6_REPORT.md        # Full World V6 active causal experimentation report
 └── requirements.txt
 ```
 
@@ -68,7 +76,25 @@ All models are evaluated under strict pre-step forward forecasting (`predict_nex
 
 ![Benchmark and Architectural Ablations Summary](results/figures/benchmark_comparison.png)
 
-See [`EXPERIMENT_REPORT.md`](EXPERIMENT_REPORT.md) for the complete analysis across `easy`, `standard`, and `hard` difficulty tiers, all five architectural ablations (`NoRouting`, `NoHebbian`, `NoAntiCollapse`, `NoAdaptiveTimescales`, `NoLifecycle`), and documented limitations (including CPU step latency, precision–recall trade-offs, and indirect chain shortcuts from purely observational data).
+See [`EXPERIMENT_REPORT.md`](EXPERIMENT_REPORT.md) for the complete World V2 analysis across `easy`, `standard`, and `hard` difficulty tiers, all five architectural ablations, and documented limitations.
+
+---
+
+## World V6 Results — Active Causal Experimentation (Held-Out Seeds `601–606`)
+
+Evaluated across **18 held-out observationally equivalent worlds** (`6 seeds × {chain, fork, unknown}`), **18 high-noise stress-test worlds** (`dyn_std=0.45, obs_std=0.14`), and a **30-trial heteroscedastic equal-mean benchmark** (zero oracle access; see [`WORLD_V6_REPORT.md`](WORLD_V6_REPORT.md)):
+
+| Method | Obs Ignorance ($\uparrow$) | Disc Acc All ($\uparrow$) | Chain/Fork Acc ($\uparrow$) | Unknown Acc ($\uparrow$) | Brier ($\downarrow$) | ECE ($\downarrow$) | IG / Cost ($\uparrow$) | Struct F1 Pre $\to$ Post | Obs nMSE ($\downarrow$) | High-Noise Acc / Brier | Heteroscedastic Equal-Mean Acc |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Full_NEXUS_V6** | **1.000** | **1.000** | **1.000** | **1.000** | **0.000** | **0.000** | **9.70** | 0.756 $\to$ **1.000** | 0.577 | **0.944** / **0.059** | **1.000** |
+| **Passive_NEXUS** | **1.000** | 0.333 | 0.500 | 0.000 | 0.667 | **0.000** | 0.00 | 0.756 $\to$ 0.756 | **0.570** | 0.333 / 0.667 | 0.500 |
+| **Random_Intervention** | **1.000** | 0.778 | 0.750 | 0.833 | 0.185 | 0.037 | 1.57 | 0.756 $\to$ 0.937 | **0.570** | 0.667 / 0.369 | 0.700 |
+| **MeanOnly_Selector** | **1.000** | **1.000** | **1.000** | **1.000** | **0.000** | **0.000** | 8.28 | 0.756 $\to$ **1.000** | 0.579 | **0.944** / 0.111 | 0.500 |
+| **NoUnknown_Ablation** | 0.976 | 0.667 | **1.000** | **0.000** | 0.667 | 0.333 | 5.98 | 0.894 $\to$ 0.952 | 0.577 | 0.667 / 0.665 | — |
+
+![World V6 Stage A -> B -> C Posterior & Entropy Trajectories](results_v6/figures/v6_stage_trajectories.png)
+
+![World V6 Benchmark Summary](results_v6/figures/v6_benchmark_summary.png)
 
 ---
 
@@ -80,12 +106,17 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Run automated invariant tests (Phase 1, World V2, and V0.3 upgrades)
+# 2. Run automated invariant tests (World V2/V0.3 + World V6)
 PYTHONPATH=. python tests/test_nexus_v02.py
+PYTHONPATH=. python tests/test_world_v6.py
 
-# 3. Reproduce the full held-out test benchmark and ablation suite
+# 3. Reproduce the World V2 held-out benchmark and ablation suite
 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python run_experiments.py \
     --split test --workers 2 --out-dir results
+
+# 4. Reproduce the World V6 active causal experimentation suite
+OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python run_world_v6.py \
+    --workers 2 --out-dir results_v6
 ```
 
 To re-evaluate only NEXUS and its five ablations while reusing cached deterministic baseline runs:
