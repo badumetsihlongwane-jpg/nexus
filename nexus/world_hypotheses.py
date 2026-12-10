@@ -28,6 +28,14 @@ from typing import Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
 
+from nexus.mechanisms import (
+    MechanismCapsule,
+    MechanismTemplateLibrary,
+    SharedSubspaceProjector,
+    TargetSelfDynamics,
+    _fit_ridge,
+    _kronecker_features,
+)
 from nexus.organism import NEXUSConfig, NEXUSOrganismV2
 
 
@@ -1633,3 +1641,1035 @@ class NEXUSActiveWorldAgent:
         adj[u, v] = p_fk
         lags[u, v] = 2 if p_fk > 0.0 else 0
         return adj, lags
+
+
+# =====================================================================
+# 10. UNIFIED V4 + V6: MECHANISM-CAPSULE WORLD HYPOTHESES & ACTIVE DISCRIMINATION
+# =====================================================================
+UnifiedSelectionMode = Literal["full_eig", "passive", "random", "boost_pos_only"]
+
+
+@dataclass
+class MechanisticCandidateAction:
+    """Candidate single-entity or multi-entity intervention in bound slot coordinates."""
+
+    action_id: str
+    direction_tag: str                                # 'no_op', 'flip_neg', 'zero', 'boost_pos', 'dyn_push', 'joint_flip'
+    interventions: List[Tuple[int, torch.Tensor]]     # list of (target_slot, delta_obs [obs_dim])
+    cost: float
+    risk: float
+    is_noop: bool = False
+
+    @property
+    def primary_slot(self) -> int:
+        return self.interventions[0][0] if self.interventions else -1
+
+
+@dataclass
+class MechanisticActionEvaluation:
+    """Decision diagnostics for one candidate action summed across all ambiguous mechanism groups."""
+
+    action: MechanisticCandidateAction
+    eig_total: float
+    jsd_total: float
+    eig_by_edge: Dict[Tuple[int, int], float]
+    cost: float
+    risk: float
+    utility: float
+
+
+class MechanisticWorldHypothesis(WorldHypothesis):
+    """V6 WorldHypothesis built directly from a V4 MechanismCapsule!
+
+    Supports four competing mechanistic explanations for an observed driven edge (u -> v)
+    in the presence of a homeostatically pinned candidate modulator m:
+      - 'pairwise':         V4 MechanismCapsule(kind='PAIRWISE', u -> v)
+      - 'conditional_gate': V4 MechanismCapsule(kind='CONDITIONAL_GATE', u --[m]--> v)
+      - 'bilinear_synergy': V4 MechanismCapsule(kind='BILINEAR_SYNERGY', {u, m} => v)
+      - 'unknown':          Out-of-set alternative agreeing on-manifold and expanding
+                            along v's empirical dynamical subspace when do(m) perturbs m!
+    """
+
+    def __init__(
+        self,
+        name: str,
+        mech_world_kind: Literal["pairwise", "conditional_gate", "bilinear_synergy", "unknown"],
+        driver_slot: int,
+        modulator_slot: int,
+        target_slot: int,
+        self_model: TargetSelfDynamics,
+        driver_ar: TargetSelfDynamics,
+        base_W_uv: torch.Tensor,                      # [r, r] fitted Stage A linear u -> v operator
+        modulator_setpoint: torch.Tensor,             # [r] Stage A mean physical z_m (||mu_m|| > 0)
+        modulator_axis_noise: float,                  # Stage A std along v_g
+        target_dyn_cov_unit: torch.Tensor,            # [r, r] unit-trace dynamical covariance of v
+        mechanism: Optional[MechanismCapsule] = None,
+        num_entities: int = 6,
+        sub_dim: int = 4,
+    ):
+        super().__init__(
+            name=name,
+            kind="unknown" if mech_world_kind == "unknown" else "custom",
+            num_entities=num_entities,
+            obs_dim=sub_dim,
+        )
+        self.mech_world_kind = mech_world_kind
+        self.driver_slot = driver_slot
+        self.modulator_slot = modulator_slot
+        self.target_slot = target_slot
+        self.self_model = self_model
+        self.driver_ar = driver_ar
+        self.base_W_uv = base_W_uv.detach().float().clone()
+        self.modulator_setpoint = modulator_setpoint.detach().float().clone()
+        self.mu_norm = max(1e-4, float(torch.norm(self.modulator_setpoint).item()))
+        self.v_g_unit = self.modulator_setpoint / self.mu_norm
+        self.modulator_axis_noise = modulator_axis_noise
+        self.target_dyn_cov_unit = target_dyn_cov_unit.detach().float().clone()
+        self.mechanism = mechanism
+        self.sub_dim = sub_dim
+        self.unknown_var_gain: float = 2.80
+
+    def modulator_off_manifold_shift(self, z_m_phys: torch.Tensor) -> float:
+        """Normalized deviation of modulator m along its setpoint axis v_g relative to Stage A."""
+        s_now = float(torch.dot(self.v_g_unit, z_m_phys.detach().float()).item())
+        return abs(s_now - self.mu_norm) / self.mu_norm
+
+    def predict_z_distribution(
+        self,
+        z_cent_all: torch.Tensor,
+        z_m_phys: torch.Tensor,
+        m_intervened: bool = False,
+        driver_extra_cov: Optional[torch.Tensor] = None,
+    ) -> PredictiveGaussian:
+        """Predicts full multivariate Gaussian distribution P(z_v(t+1) | z_prev, z_m_phys, W)
+        directly evaluating the underlying V4 MechanismCapsule and propagating driver uncertainty
+        through the mechanism's exact analytical Jacobian!
+        """
+        u = self.driver_slot
+        m = self.modulator_slot
+        v = self.target_slot
+        r = self.sub_dim
+
+        z_v = z_cent_all[v].detach().float()
+        z_u = z_cent_all[u].detach().float()
+        z_m = z_m_phys.detach().float()
+
+        self_mean = (z_v @ self.self_model.A_self.T) + self.self_model.b_self
+        base_cov = self.self_model.noise_cov.detach().float()
+        d_off = self.modulator_off_manifold_shift(z_m)
+        on_manifold = (not m_intervened) and (d_off * self.mu_norm <= 3.0 * self.modulator_axis_noise + 0.08)
+
+        # On-manifold (passive Stage A): ALL 4 mechanism classes agree identically with observational law!
+        if on_manifold:
+            mean_obs = self_mean + (z_u @ self.base_W_uv.T)
+            cov_obs = base_cov
+            if driver_extra_cov is not None:
+                cov_obs = cov_obs + (self.base_W_uv @ driver_extra_cov @ self.base_W_uv.T)
+            return PredictiveGaussian(mean=mean_obs, cov=cov_obs)
+
+        # Off-manifold (interventional regime where do(m) moved m away from its Stage A setpoint!)
+        if self.mech_world_kind == "unknown":
+            # Out-of-set mechanism: neutral baseline mean + unit-trace covariance scaled by
+            # expected driver energy ||W_uv z_u||^2 + trace(W_uv cov_u W_uv^T)
+            drive_vec = z_u @ self.base_W_uv.T
+            drive_energy = float(torch.sum(drive_vec * drive_vec).item())
+            if driver_extra_cov is not None:
+                prop_cov = self.base_W_uv @ driver_extra_cov @ self.base_W_uv.T
+                drive_energy += float(torch.trace(prop_cov).item())
+            drive_energy = max(0.25, drive_energy)
+            cov_u = base_cov + (self.unknown_var_gain * drive_energy) * self.target_dyn_cov_unit
+            return PredictiveGaussian(mean=self_mean, cov=cov_u)
+
+        # Evaluate the real V4 MechanismCapsule directly!
+        assert self.mechanism is not None
+        z_input = z_cent_all.detach().float().clone()
+        z_input[m] = z_m  # Modulator uses uncentered physical dynamical state!
+        mech_delta = self.mechanism.predict_z(z_input)
+        mean_pred = self_mean + mech_delta
+
+        # Exact analytical Jacobian covariance propagation + epistemic mechanism parameter uncertainty!
+        cov_pred = base_cov.clone()
+        drive_vec = z_u @ self.base_W_uv.T  # [r]
+        drive_outer = torch.outer(drive_vec, drive_vec)  # [r, r] rank-1 ray along W_uv @ z_u
+
+        if self.mechanism.kind == "PAIRWISE":
+            assert self.mechanism.W_lin is not None
+            J_u = self.mechanism.W_lin
+            # Mild finite-sample operator epistemic variance along the drive ray
+            cov_pred = cov_pred + (0.04 ** 2) * drive_outer
+        elif self.mechanism.kind == "CONDITIONAL_GATE":
+            assert self.mechanism.W_driver is not None and self.mechanism.gate_vec is not None
+            # Integrate epistemic uncertainty over the unobserved Stage A gate threshold
+            # b_g ~ N(0.10 * mu_norm, (0.35 * mu_norm)^2) via 5-point Gauss-Hermite quadrature!
+            # Near s = 0 (B:zero), gate value is highly uncertain -> large variance -> low EIG!
+            # Near s = -1 (B:flip_neg), gate is robustly saturated OFF -> tiny variance -> high EIG!
+            s_val = float(torch.dot(self.mechanism.gate_vec, z_m).item())
+            steep = self.mechanism.gate_steepness
+            b_mean = self.mechanism.gate_bias
+            b_std = 0.35 * self.mu_norm
+            gh_nodes = (-2.02018, -0.95857, 0.0, 0.95857, 2.02018)
+            gh_weights = (0.01995, 0.39362, 0.94531, 0.39362, 0.01995)
+            w_tot = sum(gh_weights)
+            g_vals = []
+            for nd in gh_nodes:
+                b_q = b_mean + math.sqrt(2.0) * b_std * nd
+                logit_q = max(-18.0, min(18.0, steep * (s_val - b_q)))
+                g_vals.append(1.0 / (1.0 + math.exp(-logit_q)))
+            g_mean = sum(w * g for w, g in zip(gh_weights, g_vals)) / w_tot
+            g_var = sum(w * ((g - g_mean) ** 2) for w, g in zip(gh_weights, g_vals)) / w_tot
+            mean_pred = self_mean + g_mean * drive_vec
+            cov_pred = cov_pred + (g_var + (0.04 * g_mean) ** 2) * drive_outer
+            J_u = g_mean * self.mechanism.W_driver
+        elif self.mechanism.kind == "BILINEAR_SYNERGY":
+            assert self.mechanism.W_bilin is not None
+            W_3d = self.mechanism.W_bilin.reshape(r, r, r)
+            J_u = torch.einsum("dij,j->di", W_3d, z_m)
+            # Epistemic + sensor uncertainty on the modulator projection ratio s_m = (v_g^T z_m)/mu_norm
+            # propagates along the 1D ray W_uv @ z_u (leaves orthogonal space sharp to detect Unknown!)
+            s_ratio_std = math.sqrt((self.modulator_axis_noise / self.mu_norm) ** 2 + (0.08 * d_off) ** 2)
+            cov_pred = cov_pred + (s_ratio_std ** 2) * drive_outer
+        else:
+            J_u = self.base_W_uv
+
+        if driver_extra_cov is not None:
+            cov_pred = cov_pred + (J_u @ driver_extra_cov @ J_u.T)
+
+        return PredictiveGaussian(mean=mean_pred, cov=cov_pred)
+
+    def predict_for_mechanistic_action(
+        self,
+        action: MechanisticCandidateAction,
+        z_cent_t: torch.Tensor,
+        z_phys_t: torch.Tensor,
+        projector: SharedSubspaceProjector,
+    ) -> PredictiveGaussian:
+        """2-step do-calculus rollout predicting P(z_v(t+2) | do(action), W)."""
+        u = self.driver_slot
+        m = self.modulator_slot
+        v = self.target_slot
+
+        int_map: Dict[int, torch.Tensor] = {
+            slot: projector.project(delta_obs) for slot, delta_obs in action.interventions
+        }
+
+        # Step t+1 state of driver u (either intervened or propagated via driver AR(1) with noise cov!)
+        if u in int_map:
+            z_u_tp1 = z_cent_t[u] + int_map[u]
+            u_extra_cov: Optional[torch.Tensor] = None
+        else:
+            z_u_tp1 = (z_cent_t[u] @ self.driver_ar.A_self.T) + self.driver_ar.b_self
+            u_extra_cov = self.driver_ar.noise_cov
+
+        # Step t+1 state of modulator m (if do(m), sever homeostatic pin!)
+        m_intervened = m in int_map
+        if m_intervened:
+            z_m_tp1_phys = z_phys_t[m] + int_map[m]
+        else:
+            z_m_tp1_phys = z_phys_t[m].clone()
+
+        # Step t+1 state of target v (before do(m) takes effect at t+2!)
+        if v in int_map:
+            z_v_tp1 = z_cent_t[v] + int_map[v]
+        else:
+            z_v_tp1 = self.predict_z_distribution(
+                z_cent_all=z_cent_t,
+                z_m_phys=z_phys_t[m],
+                m_intervened=False,
+            ).mean
+
+        z_cent_tp1 = z_cent_t.detach().float().clone()
+        z_cent_tp1[u] = z_u_tp1
+        z_cent_tp1[v] = z_v_tp1
+
+        # Step t+2 outcome distribution of target v!
+        return self.predict_z_distribution(
+            z_cent_all=z_cent_tp1,
+            z_m_phys=z_m_tp1_phys,
+            m_intervened=m_intervened,
+            driver_extra_cov=u_extra_cov,
+        )
+
+
+@dataclass
+class MechanisticEdgeHypothesisGroup:
+    """Pairs one discovered driven edge (u -> v) + pinned modulator m with its V4-MechanismCapsule
+    HypothesisPopulation and calibrated V6 HypothesisPosterior.
+    """
+
+    driver_slot: int
+    modulator_slot: int
+    target_slot: int
+    population: HypothesisPopulation
+    posterior: HypothesisPosterior
+    committed: bool = False
+    committed_kind: Optional[str] = None
+
+
+class UnifiedExperimentSelector:
+    """Selects active interventions across ALL unresolved MechanisticEdgeHypothesisGroups
+    maximizing summed full-distribution Expected Information Gain minus cost and risk:
+
+        a* = argmax_{a in A} [ sum_g EIG_g(a) - lambda_c C(a) - lambda_r R(a) ]
+
+    Simultaneously computes summed full-distribution pairwise JSD diagnostics.
+    """
+
+    def __init__(
+        self,
+        lambda_cost: float = 1.0,
+        lambda_risk: float = 0.5,
+        n_mc_samples: int = 160,
+        selection_mode: UnifiedSelectionMode = "full_eig",
+        seed: int = 0,
+    ):
+        self.lambda_cost = lambda_cost
+        self.lambda_risk = lambda_risk
+        self.n_mc_samples = n_mc_samples
+        self.selection_mode: UnifiedSelectionMode = selection_mode
+        self._rng = torch.Generator()
+        self._rng.manual_seed(int(seed) + 19_417)
+
+    def __deepcopy__(self, memo: Dict[int, object]) -> "UnifiedExperimentSelector":
+        cls = self.__class__
+        res = cls.__new__(cls)
+        memo[id(self)] = res
+        res.lambda_cost = self.lambda_cost
+        res.lambda_risk = self.lambda_risk
+        res.n_mc_samples = self.n_mc_samples
+        res.selection_mode = self.selection_mode
+        res._rng = torch.Generator()
+        res._rng.set_state(self._rng.get_state())
+        return res
+
+    def select(
+        self,
+        groups: Sequence[MechanisticEdgeHypothesisGroup],
+        candidates: Sequence[MechanisticCandidateAction],
+        z_cent_t: torch.Tensor,
+        z_phys_t: torch.Tensor,
+        projector: SharedSubspaceProjector,
+        step_seed: int = 0,
+    ) -> Tuple[MechanisticActionEvaluation, List[MechanisticActionEvaluation]]:
+        evals: List[MechanisticActionEvaluation] = []
+        for idx, act in enumerate(candidates):
+            eig_tot = 0.0
+            jsd_tot = 0.0
+            eig_by_edge: Dict[Tuple[int, int], float] = {}
+            for g_idx, grp in enumerate(groups):
+                probs = grp.posterior.prob_list()
+                dists = [
+                    h.predict_for_mechanistic_action(act, z_cent_t, z_phys_t, projector)  # type: ignore[attr-defined]
+                    for h in grp.population.hypotheses
+                ]
+                eig_g, jsd_g = monte_carlo_eig_and_pairwise_jsd(
+                    probs=probs,
+                    dists=dists,
+                    n_samples=self.n_mc_samples,
+                    seed=step_seed * 131 + idx * 17 + g_idx,
+                )
+                eig_tot += eig_g
+                jsd_tot += jsd_g
+                eig_by_edge[(grp.driver_slot, grp.target_slot)] = eig_g
+
+            util = eig_tot - self.lambda_cost * act.cost - self.lambda_risk * act.risk
+            evals.append(
+                MechanisticActionEvaluation(
+                    action=act,
+                    eig_total=eig_tot,
+                    jsd_total=jsd_tot,
+                    eig_by_edge=eig_by_edge,
+                    cost=act.cost,
+                    risk=act.risk,
+                    utility=util,
+                )
+            )
+
+        if self.selection_mode == "passive":
+            chosen = next(e for e in evals if e.action.is_noop)
+            return chosen, evals
+
+        if self.selection_mode == "boost_pos_only":
+            # Ablation: intervenes on the modulator, but ONLY along the uninformative positive direction!
+            max_h = max((g.posterior.entropy() for g in groups), default=0.0)
+            if max_h < 0.10:
+                return next(e for e in evals if e.action.is_noop), evals
+            pos_evals = [e for e in evals if e.action.direction_tag == "boost_pos"]
+            if pos_evals:
+                return max(pos_evals, key=lambda e: e.eig_total), evals
+            return next(e for e in evals if e.action.is_noop), evals
+
+        if self.selection_mode == "random":
+            max_h = max((g.posterior.entropy() for g in groups), default=0.0)
+            if max_h < 0.10:
+                return next(e for e in evals if e.action.is_noop), evals
+            active_evals = [e for e in evals if not e.action.is_noop]
+            r_idx = int(torch.randint(0, len(active_evals), (1,), generator=self._rng).item())
+            return active_evals[r_idx], evals
+
+        chosen = max(evals, key=lambda e: e.utility)
+        return chosen, evals
+
+
+class NEXUSUnifiedCausalAgent:
+    """Unified V4 + V6 NEXUS Organism.
+
+    Combines:
+      - Unsupervised 6-entity identity binding (`NEXUSOrganismV2`),
+      - Shared unsupervised dynamical subspace (`SharedSubspaceProjector`),
+      - V4 `MechanismCapsule` objects (`PAIRWISE`, `CONDITIONAL_GATE`, `BILINEAR_SYNERGY`)
+        inside V6 `MechanisticWorldHypothesis` competing-world populations (+ mandatory `W_unknown`),
+      - V6 full-distribution EIG & pairwise JSD active experiment selection across all 6 entities
+        and intervention directions (`flip_neg`, `zero`, `boost_pos`, `dyn_push`, `joint_flip`, `no_op`),
+      - Post-experiment commitment of the winning V4 `MechanismCapsule` directly into live
+        forecasting and `MechanismTemplateLibrary`!
+    """
+
+    def __init__(
+        self,
+        nexus_cfg: Optional[NEXUSConfig] = None,
+        sub_dim: int = 4,
+        selection_mode: UnifiedSelectionMode = "full_eig",
+        include_unknown: bool = True,
+        lambda_cost: float = 1.0,
+        lambda_risk: float = 0.5,
+        n_mc_samples: int = 160,
+        discovery_step: int = 130,
+        obs_stage_steps: int = 180,
+        experiment_interval: int = 10,
+        max_experiments: int = 6,
+        base_cost: float = 0.08,
+        amp_cost_weight: float = 0.03,
+        risk_threshold: float = 3.2,
+        seed: int = 0,
+    ):
+        self.seed = int(seed)
+        self.nexus_cfg = nexus_cfg if nexus_cfg is not None else NEXUSConfig()
+        self.sub_dim = sub_dim
+        self.selection_mode: UnifiedSelectionMode = selection_mode
+        self.include_unknown = include_unknown
+        self.discovery_step = discovery_step
+        self.obs_stage_steps = obs_stage_steps
+        self.experiment_interval = experiment_interval
+        self.max_experiments = max_experiments
+        self.base_cost = base_cost
+        self.amp_cost_weight = amp_cost_weight
+        self.risk_threshold = risk_threshold
+
+        self.organism = NEXUSOrganismV2(self.nexus_cfg)
+        self.projector = SharedSubspaceProjector(obs_dim=self.nexus_cfg.obs_dim, sub_dim=sub_dim)
+        self.template_library = MechanismTemplateLibrary()
+        self.selector = UnifiedExperimentSelector(
+            lambda_cost=lambda_cost,
+            lambda_risk=lambda_risk,
+            n_mc_samples=n_mc_samples,
+            selection_mode=selection_mode,
+            seed=seed,
+        )
+
+        self._raw_hist: List[torch.Tensor] = []
+        self._slot_means: Optional[torch.Tensor] = None       # [N, O] Stage A mean raw obs
+        self._z_slot_means: Optional[torch.Tensor] = None     # [N, r] Stage A mean physical z
+        self.self_models: Dict[int, TargetSelfDynamics] = {}
+        self.committed_mechanisms: Dict[int, List[MechanismCapsule]] = {
+            k: [] for k in range(self.nexus_cfg.num_entities)
+        }
+        self.candidate_modulators: Dict[int, Tuple[torch.Tensor, float]] = {}  # slot -> (mu_m, axis_std)
+        self.groups: List[MechanisticEdgeHypothesisGroup] = []
+
+        self.discovered: bool = False
+        self._experiments_attempted: int = 0
+        self._last_experiment_step: int = -999
+        self._pending_action: Optional[Tuple[int, MechanisticActionEvaluation, List[int]]] = None
+        self._active_int_state: Optional[Tuple[int, MechanisticActionEvaluation, torch.Tensor, torch.Tensor]] = None
+        self.first_stage_b_evals: Optional[List[MechanisticActionEvaluation]] = None
+        self.intervention_log: List[Dict[str, object]] = []
+
+    def observe_initial(self, obs_0: torch.Tensor) -> None:
+        torch.manual_seed(self.seed + 24_201)
+        self.organism.observe_initial(obs_0)
+        self._raw_hist = [self.organism._bound_raw_hist[-1].clone()]
+        self.discovered = False
+
+    def get_last_row_to_slot(self) -> torch.Tensor:
+        return self.organism.get_last_row_to_slot()
+
+    def slot_to_current_row(self, target_slot: int) -> int:
+        r2s = self.organism.get_last_row_to_slot()
+        matches = (r2s == target_slot).nonzero(as_tuple=False)
+        return int(matches[0, 0].item()) if matches.numel() > 0 else int(target_slot)
+
+    def _current_z_states(self, x_raw: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Returns (z_phys [N, r], z_phys [N, r]) directly in the shared dynamical frame.
+
+        Because SharedSubspaceProjector's basis V_shared is orthogonal to the static entity
+        signature subspace, projecting raw observations directly preserves the true physical
+        origin z = 0 for drivers/targets without introducing finite-sample AR(1) mean-shift
+        artifacts -(1 - s_B) T z_bar_A under multiplicative/gating interventions!
+        """
+        z_phys = self.projector.project(x_raw)
+        return z_phys, z_phys
+
+    def _discover_stage_a_mechanistic_worlds(self) -> None:
+        """Unsupervised discovery at `discovery_step` (ZERO oracle access!):
+          1. Fits pooled-SVD shared dynamical basis V_shared on temporal fluctuations.
+          2. Projects uncentered slot means into V_shared to detect homeostatically pinned
+             candidate modulators (||mu_m|| > 0.45 and pin_ratio > 3.5).
+          3. Discovers all strong lag-1 pairwise driven edges (u -> v) via joint self-AR BIC.
+          4. For each driven edge (u -> v) and pinned modulator m, constructs a V6
+             HypothesisPopulation backed directly by V4 MechanismCapsule objects:
+             {pairwise, conditional_gate, bilinear_synergy (+ unknown)}!
+        """
+        n = self.nexus_cfg.num_entities
+        r = self.sub_dim
+        raw_stack = torch.stack(self._raw_hist, dim=0)  # [T, N, O]
+        self._slot_means = raw_stack.mean(dim=0)        # [N, O]
+        fluct = raw_stack - self._slot_means.unsqueeze(0)
+
+        self.projector.fit(fluct)
+        Z_phys_all = self.projector.project(raw_stack)  # [T, N, r]
+        self._z_slot_means = Z_phys_all.mean(dim=0)     # [N, r] (used ONLY for pinned modulator detection!)
+        # Work directly in physical dynamical frame Z_phys_all so true origin 0 is preserved!
+        Z_cent_all = Z_phys_all
+        X_orth_all = self.projector.orthogonal_residual(fluct)
+
+        t_len = Z_cent_all.shape[0]
+        m_pts = t_len - 1
+        ones = torch.ones(m_pts, 1, dtype=torch.float32)
+
+        # 1. Fit self-AR(1) per slot (no free bias on zero-mean entities; pinned modulators keep mean)
+        for k in range(n):
+            Xs = torch.cat([Z_cent_all[:-1, k, :], ones], dim=-1)
+            Ys = Z_cent_all[1:, k, :]
+            Ws, _, ncov = _fit_ridge(Xs, Ys, ridge=2e-2)
+            xo_p, xo_c = X_orth_all[:-1, k, :], X_orth_all[1:, k, :]
+            sig_dec = max(0.0, min(0.95, float(torch.sum(xo_p * xo_c).item()) / (float(torch.sum(xo_p * xo_p).item()) + 1e-6)))
+            self.self_models[k] = TargetSelfDynamics(
+                A_self=Ws[:, :r].contiguous(),
+                b_self=Ws[:, r].contiguous(),
+                sig_decay=sig_dec,
+                noise_cov=ncov,
+            )
+
+        # 2. Detect homeostatically pinned candidate modulators (non-zero dynamical setpoint!)
+        self.candidate_modulators.clear()
+        for k in range(n):
+            mu_k = self._z_slot_means[k]
+            mu_norm = float(torch.norm(mu_k).item())
+            if mu_norm > 0.45:
+                v_u = mu_k / mu_norm
+                proj_series = Z_phys_all[:, k, :] @ v_u
+                axis_std = float(torch.std(proj_series).item())
+                pin_ratio = mu_norm / (axis_std + 0.05)
+                if pin_ratio > 3.5:
+                    self.candidate_modulators[k] = (mu_k.clone(), axis_std)
+
+        # 3. Discover strong lag-1 pairwise edges (u -> v) via chronological split validation R^2
+        #    Fit without unregularized intercept on driven targets so physical origin z=0 stays exact!
+        n_val = max(12, int(round(m_pts * 0.28)))
+        n_tr = m_pts - n_val
+        discovered_edges: List[Tuple[int, int, torch.Tensor, TargetSelfDynamics]] = []
+
+        for v in range(n):
+            if v in self.candidate_modulators:
+                continue
+            Y_v = Z_cent_all[1:, v, :]
+            Ps_tr = Z_cent_all[:n_tr, v, :]
+            Ps_val = Z_cent_all[n_tr:-1, v, :]
+            W0, _, _ = _fit_ridge(Ps_tr, Y_v[:n_tr], ridge=2e-2)
+            mse0 = float(torch.mean((Y_v[n_tr:] - Ps_val @ W0.T) ** 2).item()) + 1e-8
+
+            best_r2 = 0.0
+            best_pack = None
+            for u in range(n):
+                if u == v or u in self.candidate_modulators:
+                    continue
+                Pu_tr = torch.cat([Ps_tr, Z_cent_all[:n_tr, u, :]], dim=-1)
+                Pu_val = torch.cat([Ps_val, Z_cent_all[n_tr:-1, u, :]], dim=-1)
+                Wu_all, _, ncov_u = _fit_ridge(Pu_tr, Y_v[:n_tr], ridge=2e-2)
+                mse_u = float(torch.mean((Y_v[n_tr:] - Pu_val @ Wu_all.T) ** 2).item())
+                r2_u = 1.0 - mse_u / mse0
+                if r2_u > best_r2:
+                    best_r2 = r2_u
+                    best_pack = (u, Wu_all, ncov_u)
+
+            if best_pack is not None and best_r2 > 0.35:
+                u_win, _, _ = best_pack
+                # Refit cleanly on all Stage A data with zero origin bias!
+                P_all = torch.cat([Z_cent_all[:-1, v, :], Z_cent_all[:-1, u_win, :]], dim=-1)
+                W_refit, _, nc_refit = _fit_ridge(P_all, Y_v, ridge=2e-2)
+                sm_v = TargetSelfDynamics(
+                    A_self=W_refit[:, :r].contiguous(),
+                    b_self=torch.zeros(r, dtype=torch.float32),
+                    sig_decay=self.self_models[v].sig_decay,
+                    noise_cov=nc_refit,
+                )
+                self.self_models[v] = sm_v
+                W_uv = W_refit[:, r:].contiguous()
+                discovered_edges.append((u_win, v, W_uv, sm_v))
+                # Initially commit observational pairwise mechanism for Stage A forecasting
+                self.committed_mechanisms[v] = [
+                    MechanismCapsule(
+                        mech_id=100 + v,
+                        kind="PAIRWISE",
+                        src_slots=(u_win,),
+                        dst_slot=v,
+                        W_lin=W_uv.clone(),
+                        lags=(1,),
+                        roles={u_win: "driver", v: "target"},
+                        noise_cov=nc_refit,
+                        status="ESTABLISHED",
+                    )
+                ]
+
+        # 4. Instantiate 4-world V4-MechanismCapsule HypothesisPopulations for each driven edge x pinned modulator!
+        self.groups.clear()
+        if not self.candidate_modulators:
+            return
+        # Pick primary pinned modulator (highest ||mu_m||)
+        m_slot = max(self.candidate_modulators.keys(), key=lambda s: float(torch.norm(self.candidate_modulators[s][0]).item()))
+        mu_m, axis_std = self.candidate_modulators[m_slot]
+        mu_norm = float(torch.norm(mu_m).item())
+        v_g_unit = mu_m / mu_norm
+
+        for u_slot, v_slot, W_uv, sm_v in discovered_edges:
+            # Empirical unit-trace dynamical covariance of target v
+            Zv_c = Z_cent_all[:, v_slot, :]
+            emp_cov = (Zv_c.T @ Zv_c) / max(1.0, float(Zv_c.shape[0] - 1))
+            emp_cov = 0.5 * (emp_cov + emp_cov.T)
+            unit_cov = emp_cov / (float(torch.trace(emp_cov).item()) + 1e-6)
+
+            # Build the three explicit V4 MechanismCapsule instances!
+            cap_pair = MechanismCapsule(
+                mech_id=1000 + v_slot * 10 + 1,
+                kind="PAIRWISE",
+                src_slots=(u_slot,),
+                dst_slot=v_slot,
+                W_lin=W_uv.clone(),
+                lags=(1,),
+                roles={u_slot: "driver", v_slot: "target"},
+                noise_cov=sm_v.noise_cov.clone(),
+                status="PROVISIONAL",
+            )
+            cap_cond = MechanismCapsule(
+                mech_id=1000 + v_slot * 10 + 2,
+                kind="CONDITIONAL_GATE",
+                src_slots=(u_slot, m_slot),
+                dst_slot=v_slot,
+                driver_slot=u_slot,
+                gate_slot=m_slot,
+                W_driver=W_uv.clone(),
+                gate_vec=v_g_unit.clone(),
+                gate_bias=0.10 * mu_norm,
+                gate_steepness=8.0 / mu_norm,
+                lags=(1, 1),
+                roles={u_slot: "driver", m_slot: "gate", v_slot: "target"},
+                noise_cov=sm_v.noise_cov.clone(),
+                status="PROVISIONAL",
+            )
+            # Exact Kronecker tensor W_bilin [r, r*r] so W_bilin @ vec(z_u x z_m) = ((v_g^T z_m)/mu_norm) * (W_uv @ z_u)
+            W_bilin = torch.einsum("di,j->dij", W_uv, v_g_unit / mu_norm).reshape(r, r * r).contiguous()
+            cap_syn = MechanismCapsule(
+                mech_id=1000 + v_slot * 10 + 3,
+                kind="BILINEAR_SYNERGY",
+                src_slots=(u_slot, m_slot),
+                dst_slot=v_slot,
+                W_bilin=W_bilin,
+                lags=(1, 1),
+                roles={u_slot: "co_parent", m_slot: "co_parent", v_slot: "target"},
+                noise_cov=sm_v.noise_cov.clone(),
+                status="PROVISIONAL",
+            )
+
+            hyps: List[WorldHypothesis] = [
+                MechanisticWorldHypothesis(
+                    name="pairwise",
+                    mech_world_kind="pairwise",
+                    driver_slot=u_slot,
+                    modulator_slot=m_slot,
+                    target_slot=v_slot,
+                    self_model=sm_v,
+                    driver_ar=self.self_models[u_slot],
+                    base_W_uv=W_uv,
+                    modulator_setpoint=mu_m,
+                    modulator_axis_noise=axis_std,
+                    target_dyn_cov_unit=unit_cov,
+                    mechanism=cap_pair,
+                    num_entities=n,
+                    sub_dim=r,
+                ),
+                MechanisticWorldHypothesis(
+                    name="conditional_gate",
+                    mech_world_kind="conditional_gate",
+                    driver_slot=u_slot,
+                    modulator_slot=m_slot,
+                    target_slot=v_slot,
+                    self_model=sm_v,
+                    driver_ar=self.self_models[u_slot],
+                    base_W_uv=W_uv,
+                    modulator_setpoint=mu_m,
+                    modulator_axis_noise=axis_std,
+                    target_dyn_cov_unit=unit_cov,
+                    mechanism=cap_cond,
+                    num_entities=n,
+                    sub_dim=r,
+                ),
+                MechanisticWorldHypothesis(
+                    name="bilinear_synergy",
+                    mech_world_kind="bilinear_synergy",
+                    driver_slot=u_slot,
+                    modulator_slot=m_slot,
+                    target_slot=v_slot,
+                    self_model=sm_v,
+                    driver_ar=self.self_models[u_slot],
+                    base_W_uv=W_uv,
+                    modulator_setpoint=mu_m,
+                    modulator_axis_noise=axis_std,
+                    target_dyn_cov_unit=unit_cov,
+                    mechanism=cap_syn,
+                    num_entities=n,
+                    sub_dim=r,
+                ),
+            ]
+            if self.include_unknown:
+                hyps.append(
+                    MechanisticWorldHypothesis(
+                        name="unknown",
+                        mech_world_kind="unknown",
+                        driver_slot=u_slot,
+                        modulator_slot=m_slot,
+                        target_slot=v_slot,
+                        self_model=sm_v,
+                        driver_ar=self.self_models[u_slot],
+                        base_W_uv=W_uv,
+                        modulator_setpoint=mu_m,
+                        modulator_axis_noise=axis_std,
+                        target_dyn_cov_unit=unit_cov,
+                        mechanism=None,
+                        num_entities=n,
+                        sub_dim=r,
+                    )
+                )
+
+            pop = HypothesisPopulation(hypotheses=hyps)
+            post = HypothesisPosterior(pop)
+            post.record_snapshot(self.discovery_step)
+            self.groups.append(
+                MechanisticEdgeHypothesisGroup(
+                    driver_slot=u_slot,
+                    modulator_slot=m_slot,
+                    target_slot=v_slot,
+                    population=pop,
+                    posterior=post,
+                )
+            )
+
+    def propose_mechanistic_candidates(self, z_cent_t: torch.Tensor, z_phys_t: torch.Tensor) -> List[MechanisticCandidateAction]:
+        """Builds candidate interventions across ALL 6 entities and intervention directions:
+        no_op, setpoint-axis interventions (flip_neg, zero, boost_pos) on pinned modulators,
+        standard dynamical nudges on all entities, plus coordinated joint_flip when driver is quiet.
+        """
+        n = self.nexus_cfg.num_entities
+        o_dim = self.nexus_cfg.obs_dim
+        candidates: List[MechanisticCandidateAction] = [
+            MechanisticCandidateAction(
+                action_id="no_op",
+                direction_tag="no_op",
+                interventions=[],
+                cost=0.0,
+                risk=0.0,
+                is_noop=True,
+            )
+        ]
+
+        def _make_action(aid: str, dtag: str, pairs_z: List[Tuple[int, torch.Tensor]]) -> MechanisticCandidateAction:
+            int_obs: List[Tuple[int, torch.Tensor]] = []
+            tot_cost = 0.0
+            tot_risk = 0.0
+            for slot, dz in pairs_z:
+                d_obs = self.projector.lift(dz)
+                amp = float(torch.norm(d_obs).item())
+                tot_cost += self.base_cost + self.amp_cost_weight * amp
+                post_norm = float(torch.norm(z_phys_t[slot] + dz).item())
+                exc = max(0.0, post_norm - self.risk_threshold)
+                tot_risk += exc * exc
+                int_obs.append((slot, d_obs))
+            return MechanisticCandidateAction(
+                action_id=aid,
+                direction_tag=dtag,
+                interventions=int_obs,
+                cost=tot_cost,
+                risk=tot_risk,
+                is_noop=False,
+            )
+
+        for slot in range(n):
+            if slot in self.candidate_modulators:
+                mu_m, _ = self.candidate_modulators[slot]
+                mu_norm = float(torch.norm(mu_m).item())
+                v_u = mu_m / mu_norm
+                s_now = float(torch.dot(v_u, z_phys_t[slot]).item())
+
+                # 1. Flip negative: +mu_m -> -1.05 * mu_m (maximally separates Pairwise / CondGate / Synergy / Unknown!)
+                dz_neg = (-1.05 * mu_norm - s_now) * v_u
+                candidates.append(_make_action(f"do(slot_{slot},flip_neg)", "flip_neg", [(slot, dz_neg)]))
+                # 2. Zero / ablate: +mu_m -> 0.0
+                dz_zero = (0.0 - s_now) * v_u
+                candidates.append(_make_action(f"do(slot_{slot},zero)", "zero", [(slot, dz_zero)]))
+                # 3. Boost positive: +mu_m -> +2.0 * mu_m (leaves Pairwise & CondGate indistinguishable!)
+                dz_pos = (2.0 * mu_norm - s_now) * v_u
+                candidates.append(_make_action(f"do(slot_{slot},boost_pos)", "boost_pos", [(slot, dz_pos)]))
+            else:
+                # Standard dynamical perturbation along slot's empirical principal axis
+                raw_stack = torch.stack(self._raw_hist[-100:], dim=0)
+                zk = self.projector.project(raw_stack[:, slot, :])
+                zk = zk - zk.mean(dim=0, keepdim=True)
+                _, _, vh = torch.linalg.svd(zk, full_matrices=False)
+                u_dir = vh[0] / (float(torch.norm(vh[0]).item()) + 1e-8)
+                sign = -1.0 if float(torch.dot(z_cent_t[slot], u_dir).item()) >= 0.0 else 1.0
+                dz = (sign * 1.4) * u_dir
+                candidates.append(_make_action(f"do(slot_{slot},dyn_push)", "dyn_push", [(slot, dz)]))
+
+        # Optional coordinated 2-entity action: boost driver + flip modulator (helpful if driver is currently near 0!)
+        for grp in self.groups:
+            if grp.posterior.entropy() > 0.15 and grp.modulator_slot in self.candidate_modulators:
+                m = grp.modulator_slot
+                u = grp.driver_slot
+                mu_m, _ = self.candidate_modulators[m]
+                mu_norm = float(torch.norm(mu_m).item())
+                v_u = mu_m / mu_norm
+                s_now = float(torch.dot(v_u, z_phys_t[m]).item())
+                dz_neg = (-1.05 * mu_norm - s_now) * v_u
+
+                # Push driver away from zero along its current or primary direction
+                zu_n = float(torch.norm(z_cent_t[u]).item())
+                if zu_n > 0.2:
+                    u_boost_dir = z_cent_t[u] / zu_n
+                else:
+                    u_boost_dir = torch.zeros(self.sub_dim)
+                    u_boost_dir[0] = 1.0
+                dz_drv = max(0.0, 1.5 - zu_n) * u_boost_dir
+                if float(torch.norm(dz_drv).item()) > 0.25:
+                    candidates.append(
+                        _make_action(
+                            f"do(slot_{u}+slot_{m},joint_flip)",
+                            "joint_flip",
+                            [(m, dz_neg), (u, dz_drv)],
+                        )
+                    )
+        return candidates
+
+    def maybe_select_experiment(
+        self,
+        current_step: int,
+    ) -> Optional[Tuple[List[Tuple[int, torch.Tensor]], MechanisticActionEvaluation]]:
+        if current_step < self.obs_stage_steps or (not self.discovered) or (not self.groups):
+            return None
+        if self._pending_action is not None or self._active_int_state is not None:
+            return None
+        if self._experiments_attempted >= self.max_experiments:
+            return None
+        if (current_step - self._last_experiment_step) < self.experiment_interval and current_step > self.obs_stage_steps:
+            return None
+
+        z_cent_t, z_phys_t = self._current_z_states(self._raw_hist[-1])
+        candidates = self.propose_mechanistic_candidates(z_cent_t, z_phys_t)
+        chosen, all_evals = self.selector.select(
+            groups=self.groups,
+            candidates=candidates,
+            z_cent_t=z_cent_t,
+            z_phys_t=z_phys_t,
+            projector=self.projector,
+            step_seed=self.seed * 1_000 + current_step,
+        )
+        if self.first_stage_b_evals is None:
+            self.first_stage_b_evals = all_evals
+
+        self._last_experiment_step = current_step
+        if chosen.action.is_noop:
+            self.intervention_log.append(
+                {
+                    "step": current_step,
+                    "action_id": "no_op",
+                    "direction_tag": "no_op",
+                    "cost": 0.0,
+                    "eig": chosen.eig_total,
+                    "jsd": chosen.jsd_total,
+                    "is_noop": True,
+                }
+            )
+            return None
+
+        row_actions: List[Tuple[int, torch.Tensor]] = []
+        slots_int: List[int] = []
+        for slot, d_obs in chosen.action.interventions:
+            row_actions.append((self.slot_to_current_row(slot), d_obs.clone()))
+            slots_int.append(slot)
+
+        self._experiments_attempted += 1
+        self._pending_action = (current_step, chosen, slots_int)
+        return row_actions, chosen
+
+    def predict_next(self) -> torch.Tensor:
+        """Pre-step forecasting using live committed V4 MechanismCapsules (once discovered)."""
+        if not self.discovered:
+            return self.organism.predict_next()
+
+        assert self._slot_means is not None and self._z_slot_means is not None
+        x_raw_prev = self._raw_hist[-1]
+        z_cent_prev, z_phys_prev = self._current_z_states(x_raw_prev)
+        x_orth_prev = self.projector.orthogonal_residual(x_raw_prev - self._slot_means)
+
+        n = self.nexus_cfg.num_entities
+        z_cent_next = torch.zeros_like(z_cent_prev)
+        x_orth_next = torch.zeros_like(x_orth_prev)
+
+        # Build mixed input where modulators carry physical uncentered z_phys (for gate/bilinear accuracy!)
+        z_mech_in = z_cent_prev.clone()
+        for m_slot in self.candidate_modulators:
+            z_mech_in[m_slot] = z_phys_prev[m_slot]
+
+        for v in range(n):
+            sm = self.self_models[v]
+            zv = (z_cent_prev[v] @ sm.A_self.T) + sm.b_self
+            for cap in self.committed_mechanisms[v]:
+                if cap.status == "ESTABLISHED":
+                    zv = zv + cap.predict_z(z_mech_in)
+            z_cent_next[v] = zv
+            x_orth_next[v] = sm.sig_decay * x_orth_prev[v]
+
+        z_phys_next = z_cent_next
+        pred_slot_obs = (
+            self.projector.lift(z_phys_next)
+            + (self._slot_means - self.projector.lift(self._z_slot_means))
+            + x_orth_next
+        )
+        self.organism._last_pred_slot_obs = pred_slot_obs.clone()
+        return pred_slot_obs[self.organism.get_last_row_to_slot()].clone()
+
+    def _commit_resolved_mechanisms(self, confidence_threshold: float = 0.70) -> None:
+        """Commits winning V4 MechanismCapsules into live prediction & MechanismTemplateLibrary!"""
+        for grp in self.groups:
+            map_name, map_prob = grp.posterior.map_hypothesis()
+            if map_prob < confidence_threshold:
+                continue
+            grp.committed = True
+            grp.committed_kind = map_name
+            h_win = grp.population.get(map_name)
+            assert isinstance(h_win, MechanisticWorldHypothesis)
+            if h_win.mechanism is not None:
+                cap = h_win.mechanism
+                cap.status = "ESTABLISHED"
+                cap.confidence = map_prob
+                self.committed_mechanisms[grp.target_slot] = [cap]
+                if cap.kind in ("CONDITIONAL_GATE", "BILINEAR_SYNERGY"):
+                    self.template_library.register_from_capsule(cap)
+
+    def update(self, step: int, obs_t: torch.Tensor) -> Dict[str, float]:
+        # Efference copy for our own commanded intervention(s) so binding stays 100% locked
+        if self._pending_action is not None and self.organism._last_pred_slot_obs is not None:
+            _, chosen_eval, _ = self._pending_action
+            for slot, d_obs in chosen_eval.action.interventions:
+                self.organism._last_pred_slot_obs[slot] = self._raw_hist[-1][slot] + d_obs.detach()
+
+        if not self.discovered:
+            info = self.organism.update(obs_t)
+            x_raw = self.organism._bound_raw_hist[-1].clone()
+            self._raw_hist.append(x_raw)
+            if step == self.discovery_step:
+                self._discover_stage_a_mechanistic_worlds()
+                self.discovered = True
+            return info
+
+        # Post-discovery clean unsupervised binding
+        x_raw, _ = self.organism._bind_observations(obs_t.detach())
+        self._raw_hist.append(x_raw.clone())
+
+        # Stage A Online Observational Tracking (`discovery_step < step <= obs_stage_steps`)
+        if step <= self.obs_stage_steps and len(self._raw_hist) >= 2:
+            z_cent_prev, z_phys_prev = self._current_z_states(self._raw_hist[-2])
+            z_cent_curr, _ = self._current_z_states(self._raw_hist[-1])
+            for grp in self.groups:
+                dists = {
+                    h.name: h.predict_z_distribution(  # type: ignore[attr-defined]
+                        z_cent_all=z_cent_prev,
+                        z_m_phys=z_phys_prev[grp.modulator_slot],
+                        m_intervened=False,
+                    )
+                    for h in grp.population.hypotheses
+                }
+                grp.posterior.update_from_distributions(
+                    step=step,
+                    outcome=z_cent_curr[grp.target_slot],
+                    pred_dists=dists,
+                )
+            return {"stage": 0.0}
+
+        # Stage C Timing Step 1: Capture realized post-intervention states at step t_int
+        if self._pending_action is not None:
+            dec_step, chosen_eval, slots_int = self._pending_action
+            self._pending_action = None
+            z_cent_int, z_phys_int = self._current_z_states(self._raw_hist[-1])
+            self._active_int_state = (dec_step, chosen_eval, z_cent_int, z_phys_int)
+            for grp in self.groups:
+                grp.posterior.record_snapshot(step)
+            return {"stage": 1.0}
+
+        # Stage C Timing Step 2: Observe realized target outcomes at t_int + 1 & update posteriors!
+        if self._active_int_state is not None:
+            dec_step, chosen_eval, z_cent_int, z_phys_int = self._active_int_state
+            self._active_int_state = None
+            z_cent_out, _ = self._current_z_states(self._raw_hist[-1])
+            int_slots = {s for s, _ in chosen_eval.action.interventions}
+
+            tot_realized_ig = 0.0
+            for grp in self.groups:
+                m_was_int = grp.modulator_slot in int_slots
+                dists = {
+                    h.name: h.predict_z_distribution(  # type: ignore[attr-defined]
+                        z_cent_all=z_cent_int,
+                        z_m_phys=z_phys_int[grp.modulator_slot],
+                        m_intervened=m_was_int,
+                    )
+                    for h in grp.population.hypotheses
+                }
+                ig_g, _ = grp.posterior.update_from_distributions(
+                    step=step,
+                    outcome=z_cent_out[grp.target_slot],
+                    pred_dists=dists,
+                )
+                tot_realized_ig += max(0.0, ig_g)
+
+            self._commit_resolved_mechanisms(confidence_threshold=0.70)
+            self.intervention_log.append(
+                {
+                    "step": dec_step,
+                    "outcome_step": step,
+                    "action_id": chosen_eval.action.action_id,
+                    "direction_tag": chosen_eval.action.direction_tag,
+                    "primary_slot": chosen_eval.action.primary_slot,
+                    "cost": chosen_eval.cost,
+                    "eig": chosen_eval.eig_total,
+                    "jsd": chosen_eval.jsd_total,
+                    "realized_ig": tot_realized_ig,
+                    "is_noop": False,
+                }
+            )
+            return {"stage": 2.0}
+
+        # Non-intervention Stage B/C steps: keep posterior snapshots logged
+        for grp in self.groups:
+            grp.posterior.record_snapshot(step)
+        return {"stage": 2.0}
+
+    def get_group_for_target(self, target_slot: int) -> Optional[MechanisticEdgeHypothesisGroup]:
+        for g in self.groups:
+            if g.target_slot == target_slot:
+                return g
+        return None
+
+    def total_intervention_cost(self) -> float:
+        return float(sum(float(r["cost"]) for r in self.intervention_log if not r.get("is_noop", False)))
+
+    def num_active_interventions(self) -> int:
+        return sum(1 for r in self.intervention_log if not r.get("is_noop", False))
+

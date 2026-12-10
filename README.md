@@ -20,10 +20,9 @@ Real-world dynamical systems often present **unordered entity observations**, **
 - **Higher-Order Mechanism Organ & Reusable Template Library (`nexus/mechanisms.py`, World V4)**:
   - Upgrades from pairwise edges to first-class `MechanismCapsule` objects carrying all 8 structural components (participants, operator, gating condition, temporal lags, causal roles, predictive uncertainty, evidence, and lifecycle).
   - Extracts a shared unsupervised dynamical subspace via pooled SVD and runs joint self-AR + outlier-robust held-out BIC competition across `PAIRWISE`, `CONDITIONAL_GATE` (SVD-initialized Variable Projection identifying driver vs gate), `BILINEAR_SYNERGY` (discovering pure zero-marginal interactions), and `REUSED_TEMPLATE` (1-parameter few-shot transfer with validation gating that rejects negative transfer).
-- **Active Causal Experimentation Organ (`nexus/world_hypotheses.py`, World V6)**:
-  - Automatically discovers observationally ambiguous causal triads (e.g., mediated chain $A \to B \to C$ vs common-cause fork $A \to B, A \to C$) strictly from bound observations and maintains competing `WorldHypothesis` models alongside a mandatory out-of-set **Unknown-World hypothesis** (`W_unknown`).
-  - Uses an exact errors-in-variables joint observational filter on passive data (preserving calibrated **observational ignorance**) and Pearl `do`-mutilated conjugate Bayesian Gaussian predictors during experimentation.
-  - Selects cost- and risk-penalized interventions via full-distribution **Expected Information Gain** ($\text{EIG}(a) = H(W \mid D) - \mathbb{E}_{y}[H(W \mid D, do(a), y)]$) alongside a pairwise full-distribution **Jensen–Shannon divergence** diagnostic ($\sum_{i,j} p_i p_j D_{JS}(P_i \,\|\, P_j)$), automatically stopping once posterior uncertainty is resolved.
+- **Active Causal Experimentation & Unified V4+V6 Mechanistic Hypotheses (`nexus/world_hypotheses.py`, Worlds V6 & V46)**:
+  - Supports both structural graph ambiguity (World V6: mediated chain vs common-cause fork + `W_unknown`) and **unified V4+V6 mechanism-class ambiguity** (World V46: competing `MechanisticWorldHypothesis` models built directly from V4 `MechanismCapsule` objects—`PAIRWISE`, `CONDITIONAL_GATE`, `BILINEAR_SYNERGY` + `unknown`).
+  - Uses exact errors-in-variables filtering / signature-orthogonal physical coordinates to maintain calibrated **observational ignorance** during Stage A, propagates analytical Jacobian + Gauss-Hermite threshold epistemic uncertainty during Stage B full-distribution EIG & pairwise $D_{JS}$ selection (choosing both *which entity* and *which direction* to intervene on), and commits the winning V4 `MechanismCapsule` directly into live forecasting & `MechanismTemplateLibrary`.
 
 ---
 
@@ -35,30 +34,36 @@ nexus/
 │   ├── world_v2.py           # 6-entity non-stationary causal benchmark (NEXUS World V2)
 │   ├── world_v4.py           # Higher-order synergy, conditional gating & reuse (World V4)
 │   ├── world_v6.py           # Exact observationally-equivalent worlds (Chain, Fork, Unknown)
+│   ├── world_v46.py          # Unified V4+V6: 4 observationally equivalent mechanism classes
 │   ├── organism.py           # Repaired NEXUS V0.2/V0.3 multi-clock relational organism
 │   ├── mechanisms.py         # World V4 MechanismCapsule organ & reusable template library
-│   ├── world_hypotheses.py   # Isolated World V6 competing-hypotheses & active EIG organ
+│   ├── world_hypotheses.py   # V6 & Unified V4+V6 MechanisticWorldHypothesis + EIG organ
 │   ├── baselines.py          # Parameter-matched baselines (A-D) for World V2
 │   ├── metrics.py            # Vectorized evaluation suite & counterfactual do(·) probes
 │   ├── visualize.py          # World V2 graph evolution, trajectory, and summary plotting
 │   ├── visualize_v4.py       # World V4 mechanism breakdown, efficiency & reuse plotting
-│   └── visualize_v6.py       # World V6 posterior, EIG/JSD, and benchmark visualizations
+│   ├── visualize_v6.py       # World V6 posterior, EIG/JSD, and benchmark visualizations
+│   └── visualize_v46.py      # Unified V4+V6 4-world trajectories & direction EIG plots
 ├── tests/
 │   ├── test_nexus_v02.py     # Automated Phase 1, Phase 2, and V0.3 invariant tests
 │   ├── test_world_v4.py      # Pure synergy, gate suppression, role & reuse invariant tests
-│   └── test_world_v6.py      # Observational equivalence, variance-only EIG, & V6 E2E tests
+│   ├── test_world_v6.py      # Observational equivalence, variance-only EIG, & V6 E2E tests
+│   └── test_world_v46.py     # Unified V4+V6 4-way equivalence & active commit E2E tests
 ├── docs/
 │   └── PHASE1_AUDIT.md       # Code-level audit of the 10 defects in prototype_v01.py
 ├── results/                  # World V2 CSVs, JSON snapshots, and PNG figures
 ├── results_v4/               # World V4 CSVs, JSON snapshots, and PNG figures
 ├── results_v6/               # World V6 CSVs, JSON snapshots, and PNG figures
+├── results_v46/              # Unified V4+V6 CSVs, JSON snapshots, and PNG figures
 ├── prototype_v01.py          # Original 3-entity prototype preserved for audit comparison
 ├── run_experiments.py        # Reproducible World V2 benchmark & ablation runner
 ├── run_world_v4.py           # Reproducible World V4 higher-order & template-reuse runner
 ├── run_world_v6.py           # Reproducible World V6 active-experimentation benchmark runner
+├── run_world_v46.py          # Reproducible Unified V4+V6 benchmark runner (48 worlds)
 ├── EXPERIMENT_REPORT.md      # Full World V2 scientific report
 ├── WORLD_V4_REPORT.md        # Full World V4 higher-order mechanism discovery report
 ├── WORLD_V6_REPORT.md        # Full World V6 active causal experimentation report
+├── WORLD_V46_REPORT.md       # Full Unified V4+V6 active mechanism discrimination report
 └── requirements.txt
 ```
 
@@ -128,6 +133,24 @@ Evaluated across **6 held-out worlds** testing simultaneous pure bilinear synerg
 
 ---
 
+## Unified V4 + V6 Results (World V46) — Active Mechanism Discrimination (48 Held-Out Worlds)
+
+Unifies V4 `MechanismCapsule` objects directly inside V6 `MechanisticWorldHypothesis` populations across **24 standard** and **24 high-noise** held-out worlds (`seeds 1001–1006 × {pairwise, conditional_gate, bilinear_synergy, unknown}`; zero oracle access; see [`WORLD_V46_REPORT.md`](WORLD_V46_REPORT.md)):
+
+| Method | Obs Ignorance | Acc All (24) | Acc 3 Explicit (18) | Acc Unknown (6) | Bg `D->E` Pairwise | Brier ($\downarrow$) | IG / Cost ($\uparrow$) | Post-Commit `do(B=-mu)` nMSE ($\downarrow$) | High-Noise Acc / Brier (24) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Unified_NEXUS_V46** | **1.000** | **1.000** | **1.000** | **1.000** | **1.000** | **0.000** | **13.28** | **0.114** | **1.000** / **0.000** |
+| **Passive_V4_Only** | **1.000** | 0.250 | 0.333 | 0.000 | **1.000** | 0.750 | 0.00 | 2.199 | 0.250 / 0.750 |
+| **Random_Intervention** | **1.000** | 0.875 | 0.944 | 0.667 | 0.958 | 0.137 | 4.49 | **0.114** | 0.792 / 0.261 |
+| **WrongDir_BoostPos** | **1.000** | 0.500 | 0.667 | 0.000 | 0.333 | 0.625 | 2.36 | 1.298 | 0.500 / 0.625 |
+| **NoUnknown_Ablation** | **1.000** | 0.750 | **1.000** | 0.000 | **1.000** | 0.500 | 10.51 | **0.114** | 0.750 / 0.495 |
+
+![Unified V4+V6 4-World Posterior & Entropy Trajectories](results_v46/figures/v46_four_world_trajectories.png)
+
+![Unified V4+V6 Stage B Entity & Direction EIG Diagnostics](results_v46/figures/v46_action_direction_eig.png)
+
+---
+
 ## Quickstart & Reproduction
 
 ```bash
@@ -136,10 +159,11 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Run automated invariant tests (World V2/V0.3, World V4, and World V6)
+# 2. Run automated invariant tests (V0.3, World V4, World V6, and Unified V4+V6)
 PYTHONPATH=. python tests/test_nexus_v02.py
 PYTHONPATH=. python tests/test_world_v4.py
 PYTHONPATH=. python tests/test_world_v6.py
+PYTHONPATH=. python tests/test_world_v46.py
 
 # 3. Reproduce the World V2 held-out benchmark and ablation suite
 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python run_experiments.py \
@@ -152,6 +176,10 @@ OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python run_world_v4.py \
 # 5. Reproduce the World V6 active causal experimentation suite
 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python run_world_v6.py \
     --workers 2 --out-dir results_v6
+
+# 6. Reproduce the Unified V4+V6 (World V46) 48-world benchmark suite
+OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python run_world_v46.py \
+    --workers 2 --out-dir results_v46
 ```
 
 To re-evaluate only NEXUS and its five ablations while reusing cached deterministic baseline runs:
