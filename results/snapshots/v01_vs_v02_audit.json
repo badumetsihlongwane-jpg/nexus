@@ -1,0 +1,23 @@
+{
+  "prototype_v01": {
+    "births": 404,
+    "promotions": 0,
+    "deaths": 394,
+    "established_true_A_to_B": 0,
+    "active_spurious_capsules_end": 8,
+    "mean_sys_err_first_100": 2.9879,
+    "mean_sys_err_last_100": 3.3988
+  },
+  "repaired_v02_3entity": {
+    "births": 5,
+    "promotions": 2,
+    "deaths": 4,
+    "dormancies": 0,
+    "recoveries": 0,
+    "inferred_A_to_B_score": 0.773,
+    "max_spurious_edge_score": 0.0,
+    "target_B_nmse_early": 1.0074,
+    "target_B_nmse_pre_shift": 0.505,
+    "target_B_nmse_post_adapt": 0.6505
+  }
+}
