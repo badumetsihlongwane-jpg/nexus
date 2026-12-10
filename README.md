@@ -17,6 +17,9 @@ Real-world dynamical systems often present **unordered entity observations**, **
   - Uses **hierarchical routing-by-agreement** (intra-edge softmax competition + independent inter-parent additive gates) and **conditional redundancy pruning** ($L(v \mid u_m)$ vs $L(v \mid u_m, u_k)$) to displace confounded proxy links.
   - Retains crystallized ($M_k \to 1$) capsules in an eviction-proof **Sleeping Regime Archive** (`regime_archive`) upon confirmed regime shocks, enabling fast **HMM Bayesian switching reactivation** when a previously learned regime returns.
 
+- **Higher-Order Mechanism Organ & Reusable Template Library (`nexus/mechanisms.py`, World V4)**:
+  - Upgrades from pairwise edges to first-class `MechanismCapsule` objects carrying all 8 structural components (participants, operator, gating condition, temporal lags, causal roles, predictive uncertainty, evidence, and lifecycle).
+  - Extracts a shared unsupervised dynamical subspace via pooled SVD and runs joint self-AR + outlier-robust held-out BIC competition across `PAIRWISE`, `CONDITIONAL_GATE` (SVD-initialized Variable Projection identifying driver vs gate), `BILINEAR_SYNERGY` (discovering pure zero-marginal interactions), and `REUSED_TEMPLATE` (1-parameter few-shot transfer with validation gating that rejects negative transfer).
 - **Active Causal Experimentation Organ (`nexus/world_hypotheses.py`, World V6)**:
   - Automatically discovers observationally ambiguous causal triads (e.g., mediated chain $A \to B \to C$ vs common-cause fork $A \to B, A \to C$) strictly from bound observations and maintains competing `WorldHypothesis` models alongside a mandatory out-of-set **Unknown-World hypothesis** (`W_unknown`).
   - Uses an exact errors-in-variables joint observational filter on passive data (preserving calibrated **observational ignorance**) and Pearl `do`-mutilated conjugate Bayesian Gaussian predictors during experimentation.
@@ -30,24 +33,31 @@ Real-world dynamical systems often present **unordered entity observations**, **
 nexus/
 ├── nexus/
 │   ├── world_v2.py           # 6-entity non-stationary causal benchmark (NEXUS World V2)
+│   ├── world_v4.py           # Higher-order synergy, conditional gating & reuse (World V4)
 │   ├── world_v6.py           # Exact observationally-equivalent worlds (Chain, Fork, Unknown)
 │   ├── organism.py           # Repaired NEXUS V0.2/V0.3 multi-clock relational organism
+│   ├── mechanisms.py         # World V4 MechanismCapsule organ & reusable template library
 │   ├── world_hypotheses.py   # Isolated World V6 competing-hypotheses & active EIG organ
 │   ├── baselines.py          # Parameter-matched baselines (A-D) for World V2
 │   ├── metrics.py            # Vectorized evaluation suite & counterfactual do(·) probes
 │   ├── visualize.py          # World V2 graph evolution, trajectory, and summary plotting
+│   ├── visualize_v4.py       # World V4 mechanism breakdown, efficiency & reuse plotting
 │   └── visualize_v6.py       # World V6 posterior, EIG/JSD, and benchmark visualizations
 ├── tests/
 │   ├── test_nexus_v02.py     # Automated Phase 1, Phase 2, and V0.3 invariant tests
+│   ├── test_world_v4.py      # Pure synergy, gate suppression, role & reuse invariant tests
 │   └── test_world_v6.py      # Observational equivalence, variance-only EIG, & V6 E2E tests
 ├── docs/
 │   └── PHASE1_AUDIT.md       # Code-level audit of the 10 defects in prototype_v01.py
 ├── results/                  # World V2 CSVs, JSON snapshots, and PNG figures
+├── results_v4/               # World V4 CSVs, JSON snapshots, and PNG figures
 ├── results_v6/               # World V6 CSVs, JSON snapshots, and PNG figures
 ├── prototype_v01.py          # Original 3-entity prototype preserved for audit comparison
 ├── run_experiments.py        # Reproducible World V2 benchmark & ablation runner
+├── run_world_v4.py           # Reproducible World V4 higher-order & template-reuse runner
 ├── run_world_v6.py           # Reproducible World V6 active-experimentation benchmark runner
 ├── EXPERIMENT_REPORT.md      # Full World V2 scientific report
+├── WORLD_V4_REPORT.md        # Full World V4 higher-order mechanism discovery report
 ├── WORLD_V6_REPORT.md        # Full World V6 active causal experimentation report
 └── requirements.txt
 ```
@@ -98,6 +108,26 @@ Evaluated across **18 held-out observationally equivalent worlds** (`6 seeds × 
 
 ---
 
+## World V4 Results — Higher-Order Mechanisms & Template Reuse (Held-Out Seeds `801–806`)
+
+Evaluated across **6 held-out worlds** testing simultaneous pure bilinear synergy (`R2`, zero pairwise marginals), asymmetric conditional threshold gating (`R3`), pure additive two-parent control (`R4`), and distractor rejection (`R5`), plus **positive (`reuse_match`) and negative (`reuse_mismatch`) few-shot template-reuse controls** (all methods achieve `1.000` binding accuracy; see [`WORLD_V4_REPORT.md`](WORLD_V4_REPORT.md)):
+
+| Method | Overall nMSE ($\downarrow$) | R2 Synergy nMSE | R3 CondGate nMSE | R4 Additive nMSE | 4-Way Type Acc ($\uparrow$) | HO F1 ($\uparrow$) | Driver-vs-Gate Role Acc | Add. False-Syn Reject | `do`-Synergy nMSE | `do`-CondGate nMSE | Active Params | Gain / 1k Params |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **NEXUS_V4_Full** | **0.394** | 0.055 | **0.046** | **0.022** | **1.000** | **1.000** | **1.000** | **1.000** | 0.032 | **0.014** | **404** | **2.38** |
+| **NEXUS_V03_Pairwise** | 0.713 | 0.948 | 0.801 | 0.235 | 0.667 | 0.000 | 0.000 | **1.000** | 0.927 | 0.705 | 10,535 | 0.04 |
+| **NoCondGate_Ablation** | 0.405 | 0.055 | 0.140 | **0.022** | 0.833 | **1.000** | 0.000 | **1.000** | 0.032 | 0.170 | 510 | 1.84 |
+| **DenseBilinear_NoLifecycle** | 0.617 | **0.045** | 0.143 | 0.025 | 0.167 | 0.500 | 0.000 | 0.000 | **0.023** | 0.171 | 1,166 | 0.81 |
+| **Bound_MLP_Baseline** | 1.131 | 1.463 | 0.889 | 0.361 | 0.000 | 0.000 | 0.000 | 0.000 | 1.229 | 0.619 | 13,642 | 0.01 |
+
+**Template Reuse (`reuse_match` / `reuse_mismatch`, `t_onset=240`)**: `V4_TemplateReuse` achieves **`0.199` few-shot nMSE** in **`16.0` steps** (`100%` template adoption) vs **`1.409` few-shot nMSE** and **`71.0` steps** for `V4_ColdStart_NoReuse`, while rejecting **`100%` (`6/6`)** of incompatible operators on `reuse_mismatch` with zero negative transfer.
+
+![World V4 Per-Mechanism Error & Counterfactual Probes](results_v4/figures/v4_mechanism_breakdown.png)
+
+![World V4 Few-Shot Template Reuse vs Negative-Transfer Control](results_v4/figures/v4_template_reuse_curves.png)
+
+---
+
 ## Quickstart & Reproduction
 
 ```bash
@@ -106,15 +136,20 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Run automated invariant tests (World V2/V0.3 + World V6)
+# 2. Run automated invariant tests (World V2/V0.3, World V4, and World V6)
 PYTHONPATH=. python tests/test_nexus_v02.py
+PYTHONPATH=. python tests/test_world_v4.py
 PYTHONPATH=. python tests/test_world_v6.py
 
 # 3. Reproduce the World V2 held-out benchmark and ablation suite
 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python run_experiments.py \
     --split test --workers 2 --out-dir results
 
-# 4. Reproduce the World V6 active causal experimentation suite
+# 4. Reproduce the World V4 higher-order mechanism & template-reuse suite
+OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python run_world_v4.py \
+    --workers 2 --out-dir results_v4
+
+# 5. Reproduce the World V6 active causal experimentation suite
 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python run_world_v6.py \
     --workers 2 --out-dir results_v6
 ```

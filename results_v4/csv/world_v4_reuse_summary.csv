@@ -1,0 +1,7 @@
+mode,method,fewshot_nmse,late_nmse,template_adopted_rate,synergy_recovered_rate,steps_to_discover
+reuse_match,V4_TemplateReuse,0.19858244577318027,0.1739451426143042,1.0,1.0,16.0
+reuse_match,V4_ColdStart_NoReuse,1.4089476085469004,0.501515648199772,0.0,1.0,71.0
+reuse_match,NEXUS_V03_Pairwise,1.0700777080847337,1.023237517682094,0.0,0.0,120.0
+reuse_mismatch,V4_TemplateReuse,1.4390029291070559,0.8098120801235927,0.0,0.8333333333333334,87.0
+reuse_mismatch,V4_ColdStart_NoReuse,1.4390029291070559,0.8098120801235927,0.0,0.8333333333333334,87.0
+reuse_mismatch,NEXUS_V03_Pairwise,1.0379233492991728,1.0662603294801942,0.0,0.0,120.0
